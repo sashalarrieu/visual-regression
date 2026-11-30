@@ -1,11 +1,16 @@
-# POC : refresh complet du ticket Notion à chaque event PR.
+# Sync l’état des PRs GitHub dans les tickets Notion.
 # - tags flexibles (#PR50, PR #50, …) → label statut
 # - section « GitHub PRs » (titre + lien + commits liés au ticket)
 # - colonnes « PR status » / « PR done » (schéma auto si absent)
 #
-# Détection ticket : URL Notion ou ID (ex. VR-3) dans titre/body/branche/commits.
+# Détection ticket : URL Notion ou ID PREFIX-123 (tout préfixe, sauf si NOTION_ID_PREFIX est défini)
+# dans titre/body/branche/commits et dans les commentaires (conversation, review, inline).
+# Titre, description et branche sont relus sur la PR au moment du run.
+# Description PR : section « Tickets liés » (ID cliquable, nom, date du lien).
 # Secret : NOTION_API_VR
 # Data sources : NOTION_DATA_SOURCE_IDS dans sync-notion-pr-status.mjs
+#
+# issue_comment / review : le workflow exécuté est celui de la branche par défaut.
 name: Notion PR status
 
 on:
@@ -18,13 +23,35 @@ on:
       - ready_for_review
       - converted_to_draft
       - closed
+  issue_comment:
+    types:
+      - created
+      - edited
+  pull_request_review_comment:
+    types:
+      - created
+      - edited
+  pull_request_review:
+    types:
+      - submitted
+      - edited
 
 permissions:
   contents: read
-  pull-requests: read
+  issues: read
+  pull-requests: write
+
+concurrency:
+  group: notion-pr-status
+  cancel-in-progress: false
 
 jobs:
   sync:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.type != 'Bot') ||
+      (github.event_name == 'pull_request_review_comment' && github.event.comment.user.type != 'Bot') ||
+      (github.event_name == 'pull_request_review' && github.event.review.user.type != 'Bot')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -33,16 +60,15 @@ jobs:
       - name: Sync PR status into Notion ticket content
         env:
           NOTION_TOKEN: ${{ secrets.NOTION_API_VR }}
-          NOTION_ID_PROPERTY: ID
-          NOTION_ID_PREFIX: VR
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          PR_TITLE: ${{ github.event.pull_request.title || github.event.issue.title }}
+          PR_BODY: ${{ github.event.pull_request.body || github.event.issue.body }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_HTML_URL: ${{ github.event.pull_request.html_url }}
-          PR_STATE: ${{ github.event.pull_request.state }}
-          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_HTML_URL: ${{ github.event.pull_request.html_url || github.event.issue.pull_request.html_url }}
+          PR_STATE: ${{ github.event.pull_request.state || github.event.issue.state }}
+          PR_DRAFT: ${{ github.event.pull_request.draft || github.event.issue.draft }}
           PR_MERGED: ${{ github.event.pull_request.merged }}
+          PR_COMMENT: ${{ github.event.comment.body || github.event.review.body }}
         run: node .github/scripts/sync-notion-pr-status.mjs
