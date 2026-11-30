@@ -4,7 +4,8 @@
  *
  * Résolution du ticket (dans l’ordre) :
  * 1. URL Notion dans le body de la PR
- * 2. ID ticket (ex. VR-3) dans : titre PR, description, branche, messages de commit
+ * 2. ID ticket (ex. TAS-248) dans : titre PR, description, branche, messages de commit,
+ *    commentaires (conversation, review, inline — bots exclus)
  *
  * Sur chaque ticket résolu (refresh complet) :
  * - découvrir toutes les PR liées (tags flexibles + lignes « PR #N » + PR courante)
@@ -17,8 +18,14 @@
  * → section « GitHub PRs » : « 🟢 PR #50 · Open · titre · JJ/MM/AA - HHhMM »
  *   commits : « sha · message · JJ/MM/AA - HHhMM » (sha + PR #N = liens)
  *   skip si fingerprint identique (dates incluses), sinon upsert ligne par ligne
+ * Les blocs utilisateur sous « GitHub PRs » ne sont pas supprimés.
  *
- * Secrets GitHub : NOTION_API_VR
+ * Description GitHub : section « Tickets liés » (ID cliquable, nom, date du lien).
+ * La date est posée à la première écriture et conservée ensuite.
+ * IDs ticket : tout préfixe de la forme PREFIX-123. Notion confirme que la page existe.
+ * NOTION_ID_PREFIX (virgules autorisées) limite la recherche quand il est défini.
+ *
+ * Secret GitHub : NOTION_API_VR
  * Data sources : NOTION_DATA_SOURCE_IDS ci-dessous
  *
  * Env optionnelles :
@@ -28,7 +35,7 @@
 const NOTION_DATA_SOURCE_IDS = ["40804205-6850-806d-b489-000b8b09ba97"];
 
 const NOTION_TOKEN = process.env.NOTION_TOKEN;
-const NOTION_ID_PROPERTY = process.env.NOTION_ID_PROPERTY || "ID";
+const NOTION_ID_PROPERTY = process.env.NOTION_ID_PROPERTY || " ID";
 const NOTION_ID_PREFIX = (process.env.NOTION_ID_PREFIX || "").trim().toUpperCase();
 const NOTION_VERSION = process.env.NOTION_VERSION || "2026-03-11";
 
@@ -40,6 +47,7 @@ const PR_HTML_URL = process.env.PR_HTML_URL || "";
 const PR_STATE = process.env.PR_STATE || "open";
 const PR_DRAFT = process.env.PR_DRAFT === "true";
 const PR_MERGED = process.env.PR_MERGED === "true";
+const PR_COMMENT = process.env.PR_COMMENT || "";
 
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN || "";
 const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY || "";
@@ -60,6 +68,10 @@ const SECTION_COMMIT_LINE_RE = /^[a-f0-9]{7}\s*·/i;
 const SECTION_PR_FULL_LINE_RE = /(?:PR\s*#|#PR)\s*\d+\s*·\s*(?:Open|Closed|Merged|Draft)\s*·\s*\S/i;
 
 const SECTION_TITLE = "GitHub PRs";
+const LINKED_TICKETS_START = "<!-- notion-linked-tickets:start -->";
+const LINKED_TICKETS_END = "<!-- notion-linked-tickets:end -->";
+/** Limite Notion : 2 000 caractères par objet rich_text, pas par bloc. */
+const NOTION_RICH_TEXT_CHUNK = 2000;
 const PROP_PR_STATUS = "PR status";
 const PROP_PR_DONE = "PR done";
 /** Couleurs select Notion : default | gray | brown | orange | yellow | green | blue | purple | pink | red */
@@ -73,6 +85,11 @@ const PR_STATUS_OPTIONS = [
   { name: "All done", color: "blue" },
 ];
 const DONE_PR_STATUSES = new Set(["Merged", "Closed"]);
+
+const NOTION_MIN_INTERVAL_MS = 350;
+const NOTION_MAX_429_RETRIES = 6;
+/** Scan ID fallback : plafond pages (évite de vider le quota sur d’énormes boards). */
+const MAX_ID_SCAN_PAGES = 300;
 
 function fail(message, code = 1) {
   console.error(`❌ ${message}`);
@@ -221,26 +238,102 @@ function sectionFingerprint(entries) {
     .join("\n---\n");
 }
 
-/**
- * rich_text contenu : conserve le texte, pose un lien sur chaque « PR #N » connu.
- * Tronque à ~1900 caractères (limite Notion).
- */
-function richTextContentWithPrLinks(text, prInfos) {
-  const chunk = text.slice(0, 1900);
-  const byNumber = new Map(prInfos.map(p => [Number(p.prNumber), p]));
-  const re = /PR\s*#(\d+)/gi;
-  const parts = [];
-  let last = 0;
-  for (const m of chunk.matchAll(re)) {
-    const n = Number(m[1]);
-    const pr = byNumber.get(n);
-    const start = m.index ?? 0;
-    if (start > last) parts.push(textSeg(chunk.slice(last, start)));
-    parts.push(textSeg(`PR #${n}`, pr?.url || null));
-    last = start + m[0].length;
+function acceptedTicketPrefixes() {
+  if (!NOTION_ID_PREFIX) return null;
+  return new Set(NOTION_ID_PREFIX.split(/[,\s]+/).filter(Boolean));
+}
+
+function textItemFrom(content, { annotations, link } = {}) {
+  const item = { type: "text", text: { content } };
+  if (link) item.text.link = { url: link };
+  if (annotations) item.annotations = annotations;
+  return item;
+}
+
+function pushTextChunks(out, content, options) {
+  if (!content) return;
+  for (let i = 0; i < content.length; i += NOTION_RICH_TEXT_CHUNK) {
+    out.push(textItemFrom(content.slice(i, i + NOTION_RICH_TEXT_CHUNK), options));
   }
-  if (last < chunk.length) parts.push(textSeg(chunk.slice(last)));
-  return parts.filter(Boolean);
+}
+
+const STATUS_EMOJI_TAIL_RE = /[🟢🔴💟📝]\s*$/u;
+const STATUS_EMOJI_HEAD_RE = /^[🟢🔴💟📝]\s*/u;
+
+/**
+ * Découpe seulement les segments `text` qui portent un tag PR.
+ * Annotations, liens non-PR, mentions et équations restent en place.
+ * Si le segment précédent finit déjà par un emoji de statut, on le remplace
+ * au lieu d’en préfixer un second (évite 🟢 🟢 PR #N à chaque sync).
+ */
+function rewriteRichTextPreservingFormat(richText, prInfos) {
+  const byNumber = new Map(prInfos.map(p => [Number(p.prNumber), p]));
+  const out = [];
+
+  for (const item of richText || []) {
+    const content = item?.type === "text" ? item?.text?.content : null;
+    if (typeof content !== "string") {
+      out.push(item);
+      continue;
+    }
+
+    const rewritten = replaceAllPrTagsInText(content, prInfos);
+    if (!/PR\s*#\d+/i.test(rewritten)) {
+      out.push(item);
+      continue;
+    }
+
+    let body = rewritten;
+    const prev = out[out.length - 1];
+    const prevContent = prev?.type === "text" ? prev.text?.content : null;
+    if (typeof prevContent === "string" && STATUS_EMOJI_TAIL_RE.test(prevContent) && STATUS_EMOJI_HEAD_RE.test(body)) {
+      const label = body.match(STATUS_EMOJI_HEAD_RE)?.[0] || "";
+      out[out.length - 1] = {
+        ...prev,
+        text: {
+          ...(prev.text || {}),
+          content: prevContent.replace(STATUS_EMOJI_TAIL_RE, label),
+        },
+      };
+      body = body.replace(STATUS_EMOJI_HEAD_RE, "");
+    }
+
+    const annotations = item.annotations;
+    const fallbackLink = item.text?.link?.url || null;
+    const re = /PR\s*#(\d+)/gi;
+    let last = 0;
+    for (const match of body.matchAll(re)) {
+      const prNumber = Number(match[1]);
+      const pr = byNumber.get(prNumber);
+      const start = match.index ?? 0;
+      if (start > last) {
+        pushTextChunks(out, body.slice(last, start), { annotations, link: fallbackLink });
+      }
+      pushTextChunks(out, `PR #${prNumber}`, { annotations, link: pr?.url || fallbackLink });
+      last = start + match[0].length;
+    }
+    if (last < body.length) {
+      pushTextChunks(out, body.slice(last), { annotations, link: fallbackLink });
+    }
+  }
+
+  return out;
+}
+
+function richTextSignature(parts) {
+  return JSON.stringify(
+    (parts || []).map(item => {
+      if (item?.type !== "text") {
+        return { type: item?.type || "unknown", plain: item?.plain_text || "" };
+      }
+      return {
+        type: "text",
+        content: item.text?.content || "",
+        link: item.text?.link?.url || null,
+        annotations: item.annotations || null,
+      };
+    }),
+  );
 }
 
 function computeGlobalPrStatus(prs) {
@@ -269,10 +362,6 @@ function notionHeaders(extra = {}) {
   };
 }
 
-const NOTION_MIN_INTERVAL_MS = 350;
-const NOTION_MAX_429_RETRIES = 6;
-/** Scan ID fallback : plafond pages (évite de vider le quota sur d’énormes boards). */
-const MAX_ID_SCAN_PAGES = 300;
 let notionNextSlotMs = 0;
 /** data_source_id + database_id des boards suivis (cache). */
 let trackedParentIdsPromise = null;
@@ -363,17 +452,19 @@ async function searchNotionPages(query) {
   return pages;
 }
 
-async function githubFetch(path) {
+async function githubFetch(path, { method = "GET", body } = {}) {
   if (!GITHUB_TOKEN || !GITHUB_REPOSITORY) {
     throw new Error("GITHUB_TOKEN / GITHUB_REPOSITORY manquants");
   }
   const res = await fetch(`https://api.github.com/repos/${GITHUB_REPOSITORY}${path}`, {
+    method,
     headers: {
       Authorization: `Bearer ${GITHUB_TOKEN}`,
       Accept: "application/vnd.github+json",
       "X-GitHub-Api-Version": "2022-11-28",
       "User-Agent": "notion-pr-status-sync",
     },
+    body: body ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
   let json;
@@ -383,7 +474,7 @@ async function githubFetch(path) {
     json = { message: text };
   }
   if (!res.ok) {
-    throw new Error(`GitHub API ${res.status} GET ${path}: ${json.message || text}`);
+    throw new Error(`GitHub API ${res.status} ${method} ${path}: ${json.message || text}`);
   }
   return json;
 }
@@ -408,6 +499,7 @@ function findNotionUrls(text) {
 }
 
 function extractTicketIds(text) {
+  const allowed = acceptedTicketPrefixes();
   const found = new Map();
   TICKET_ID_RE.lastIndex = 0;
   let m;
@@ -415,7 +507,7 @@ function extractTicketIds(text) {
     const prefix = m[1].toUpperCase();
     const number = Number(m[2]);
     if (!Number.isFinite(number)) continue;
-    if (NOTION_ID_PREFIX && prefix !== NOTION_ID_PREFIX) continue;
+    if (allowed && !allowed.has(prefix)) continue;
     const raw = `${prefix}-${number}`;
     found.set(raw, { prefix, number, raw });
   }
@@ -484,6 +576,71 @@ async function fetchPrCommitMessages() {
     console.warn(`⚠️  Impossible de lire les commits PR: ${err instanceof Error ? err.message : String(err)}`);
     return "";
   }
+}
+
+function isCommentEvent() {
+  const name = process.env.GITHUB_EVENT_NAME || "";
+  return name === "issue_comment" || name === "pull_request_review_comment" || name === "pull_request_review";
+}
+
+function shouldSkipCommentWithoutTicket() {
+  if (!isCommentEvent()) return false;
+  const text = PR_COMMENT.trim();
+  if (!text) return true;
+  if (findNotionUrls(text).length > 0) return false;
+  return extractTicketIds(text).length === 0;
+}
+
+function isBotActor(user) {
+  if (!user) return false;
+  if (user.type === "Bot") return true;
+  return /\[bot\]$/i.test(user.login || "");
+}
+
+async function fetchPrDiscussionText() {
+  const chunks = [];
+  if (GITHUB_TOKEN && GITHUB_REPOSITORY && PR_NUMBER) {
+    const sources = [`/issues/${PR_NUMBER}/comments`, `/pulls/${PR_NUMBER}/comments`, `/pulls/${PR_NUMBER}/reviews`];
+    try {
+      for (const source of sources) {
+        let page = 1;
+        while (page <= 5) {
+          const items = await githubFetch(`${source}?per_page=100&page=${page}`);
+          if (!Array.isArray(items) || items.length === 0) break;
+          for (const item of items) {
+            if (isBotActor(item.user)) continue;
+            if (item.body) chunks.push(item.body);
+          }
+          if (items.length < 100) break;
+          page++;
+        }
+      }
+    } catch (err) {
+      console.warn(`⚠️  Impossible de lire les commentaires PR: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  if (PR_COMMENT) chunks.push(PR_COMMENT);
+  return chunks.join("\n");
+}
+
+async function loadPullRequestContext() {
+  const context = {
+    title: PR_TITLE,
+    body: PR_BODY,
+    headRef: PR_HEAD_REF,
+    htmlUrl: PR_HTML_URL,
+  };
+  if (!GITHUB_TOKEN || !GITHUB_REPOSITORY || !PR_NUMBER) return context;
+  try {
+    const pr = await githubFetch(`/pulls/${PR_NUMBER}`);
+    if (pr?.title) context.title = pr.title;
+    if (typeof pr?.body === "string") context.body = pr.body;
+    if (pr?.head?.ref) context.headRef = pr.head.ref;
+    if (pr?.html_url) context.htmlUrl = pr.html_url;
+  } catch (err) {
+    console.warn(`⚠️  Impossible de relire la PR: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return context;
 }
 
 async function fetchAllPrCommits(prNumber) {
@@ -571,12 +728,11 @@ function buildTicketFilters(idMeta, ticket) {
     throw new Error(`Aucune propriété ID trouvée (cherché: ${NOTION_ID_PROPERTY} / Identifiant).`);
   }
   const name = idMeta.name;
-  if (idMeta.type === "unique_id" || idMeta.type === "auto_increment_id") {
-    return [
-      { property: name, unique_id: { equals: ticket.number } },
-      { property: name, auto_increment_id: { equals: ticket.number } },
-      { property: name, number: { equals: ticket.number } },
-    ];
+  if (idMeta.type === "unique_id") {
+    return [{ property: name, unique_id: { equals: ticket.number } }];
+  }
+  if (idMeta.type === "auto_increment_id") {
+    return [{ property: name, auto_increment_id: { equals: ticket.number } }];
   }
   if (idMeta.type === "rich_text") {
     return [{ property: name, rich_text: { equals: ticket.raw } }];
@@ -630,7 +786,7 @@ function readTicketRawFromPage(page, idPropertyName) {
   return prefix ? `${prefix}-${num}` : String(num);
 }
 
-/** Fallback léger : Search « VR-3 » puis match propriété ID (pas de full DB). */
+/** Fallback léger : Search « STAT-212 » puis match propriété ID (pas de full DB). */
 async function findPageBySearch(ticket, idPropertyName) {
   const trackedIds = await ensureTrackedParentIds();
   const queries = [ticket.raw, String(ticket.number)];
@@ -696,7 +852,7 @@ async function findPageByUniqueId(ticket) {
   }
 
   let lastError = null;
-  let idMetaFallback = { name: NOTION_ID_PROPERTY, type: "auto_increment_id" };
+  let idMetaFallback = { name: NOTION_ID_PROPERTY, type: "unique_id" };
   const sources = [];
 
   for (const rawId of NOTION_DATA_SOURCE_IDS) {
@@ -727,7 +883,6 @@ async function findPageByUniqueId(ticket) {
             return pageId;
           }
         } catch (err) {
-          lastError = err;
           console.warn(`⚠️  Filtre ${JSON.stringify(filter)}: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
@@ -877,25 +1032,17 @@ async function updateAllPrTaggedBlocks(pageId, prInfos) {
     // Ne pas toucher le titre de section
     if (current.trim() === SECTION_TITLE) continue;
 
-    const next = replaceAllPrTagsInText(current, prInfos);
-    const prNums = collectPrNumbersFromText(next);
-    // Texte inchangé et aucun tag PR → rien à faire
-    if (next === current && prNums.size === 0) continue;
-    // Texte inchangé mais labels déjà sync → on rafraîchit quand même les liens
-    if (next === current && prNums.size > 0) {
-      const alreadyLinked = (payload.rich_text || []).some(t => t?.href || t?.text?.link?.url);
-      const canLink = [...prNums].some(n => prInfos.find(p => p.prNumber === n)?.url);
-      if (alreadyLinked || !canLink) {
-        skipped += 1;
-        continue;
-      }
+    const nextRich = rewriteRichTextPreservingFormat(payload.rich_text, prInfos);
+    if (richTextSignature(nextRich) === richTextSignature(payload.rich_text)) {
+      skipped += 1;
+      continue;
     }
 
     await notionFetch(`/blocks/${block.id}`, {
       method: "PATCH",
       body: {
         [block.type]: {
-          rich_text: richTextContentWithPrLinks(next, prInfos),
+          rich_text: nextRich,
         },
       },
     });
@@ -1058,21 +1205,22 @@ async function rebuildGithubPrsSection(pageId, prInfos, ticketKeys) {
 
   const sectionBlocks = collectSectionTopLevelBlocks(children, headingIdx);
   const current = await readCurrentSectionEntries(sectionBlocks);
+  const managedCurrent = current.filter(entry => isGithubPrSectionManagedLine(entry.linePlain));
   const currentFp = sectionFingerprint(
-    current.map(c => ({
+    managedCurrent.map(c => ({
       linePlain: c.linePlain,
       commits: c.commits.map(x => ({ linePlain: x.linePlain })),
     })),
   );
 
-  if (currentFp === expectedFp && expected.length === current.length) {
+  if (currentFp === expectedFp && expected.length === managedCurrent.length) {
     console.log(`📚 Section « ${SECTION_TITLE} » inchangée (${expected.length} PR) — skip`);
     return;
   }
 
   const byPr = new Map();
   const orphans = [];
-  for (const cur of current) {
+  for (const cur of managedCurrent) {
     if (cur.prNumber != null && Number.isFinite(cur.prNumber) && !byPr.has(cur.prNumber)) {
       byPr.set(cur.prNumber, cur);
     } else {
@@ -1262,9 +1410,8 @@ async function resolveTargetPages(haystack) {
     }
   }
 
-  if (tickets.length > 0 && targets.size === 0) {
-    const detail = lookupErrors.length ? lookupErrors.join(" | ") : "aucun résultat Notion";
-    throw new Error(`Impossible de résoudre le(s) ticket(s) Notion (${detail})`);
+  if (tickets.length > 0 && targets.size === 0 && lookupErrors.length) {
+    throw new Error(`Impossible de résoudre le(s) ticket(s) Notion (${lookupErrors.join(" | ")})`);
   }
 
   return targets;
@@ -1272,16 +1419,31 @@ async function resolveTargetPages(haystack) {
 
 async function main() {
   if (!NOTION_TOKEN) fail("NOTION_TOKEN manquant (secret GitHub NOTION_API_VR).");
-  if (!PR_HTML_URL) fail("PR_HTML_URL manquant.");
   if (!PR_NUMBER) fail("PR_NUMBER manquant.");
+  if (shouldSkipCommentWithoutTicket()) {
+    console.log("ℹ️  Commentaire sans ticket Notion — skip.");
+    process.exit(0);
+  }
+
+  const pullRequest = await loadPullRequestContext();
+  if (!pullRequest.htmlUrl) fail("PR_HTML_URL manquant.");
 
   await ensurePrSchemaForAllSources();
 
   const commitMessages = await fetchPrCommitMessages();
-  const haystack = [PR_TITLE, PR_BODY, PR_HEAD_REF, commitMessages].filter(Boolean).join("\n");
+  const discussion = await fetchPrDiscussionText();
+  // La section gérée « Tickets liés » ne doit pas nourrir la détection (URL / ID dans un titre).
+  const bodyWithoutManagedSection = String(pullRequest.body || "").replace(
+    extractLinkedTicketsSection(pullRequest.body),
+    "",
+  );
+  const haystack = [pullRequest.title, bodyWithoutManagedSection, pullRequest.headRef, commitMessages, discussion]
+    .filter(Boolean)
+    .join("\n");
 
-  console.log(`📌 Event PR #${PR_NUMBER} — ${PR_HTML_URL}`);
-  console.log(`🌿 Branche: ${PR_HEAD_REF || "(n/a)"}`);
+  console.log(`📌 Event PR #${PR_NUMBER} — ${pullRequest.htmlUrl}`);
+  console.log(`🌿 Branche: ${pullRequest.headRef || "(n/a)"}`);
+  if (discussion) console.log("💬 Commentaires inclus dans la détection du ticket");
 
   const targets = await resolveTargetPages(haystack);
 
@@ -1302,7 +1464,123 @@ async function main() {
     await syncPage(pageId, source);
   }
 
+  await updatePullRequestLinkedTickets(targets);
+
   console.log(`💟 Sync terminée (${targets.size} page(s) Notion)`);
+}
+
+function readPageTitle(page) {
+  const props = page?.properties || {};
+  const titleProp = Object.values(props).find(prop => prop?.type === "title");
+  return (titleProp?.title || [])
+    .map(part => part.plain_text || "")
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function readPageTicketId(page) {
+  const fromProperty = readTicketRawFromPage(page, NOTION_ID_PROPERTY);
+  if (fromProperty) return fromProperty.toUpperCase();
+  for (const prop of Object.values(page?.properties || {})) {
+    const uid = readIdPayload(prop);
+    if (uid?.number == null) continue;
+    const prefix = String(uid.prefix || "").toUpperCase();
+    return prefix ? `${prefix}-${uid.number}` : String(uid.number);
+  }
+  return null;
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractLinkedTicketsSection(body) {
+  const match = String(body || "").match(
+    new RegExp(`${escapeRegExp(LINKED_TICKETS_START)}[\\s\\S]*?${escapeRegExp(LINKED_TICKETS_END)}`),
+  );
+  return match ? match[0] : "";
+}
+
+function parseExistingLinkDates(body) {
+  const dates = new Map();
+  const section = extractLinkedTicketsSection(body);
+  const re = /\[([A-Za-z][A-Za-z0-9]{0,15}-\d+)\]\([^)]*\) — .*? — lié le (.+)$/gm;
+  for (const match of section.matchAll(re)) {
+    dates.set(match[1].toUpperCase(), match[2].trim());
+  }
+  return dates;
+}
+
+function upsertLinkedTicketsSection(body, section) {
+  const source = String(body || "");
+  if (source.includes(LINKED_TICKETS_START) && source.includes(LINKED_TICKETS_END)) {
+    return source.replace(
+      new RegExp(`${escapeRegExp(LINKED_TICKETS_START)}[\\s\\S]*?${escapeRegExp(LINKED_TICKETS_END)}`),
+      () => section,
+    );
+  }
+  const trimmed = source.replace(/^\s+/, "");
+  return `${section}\n\n${trimmed}`.trimEnd() + "\n";
+}
+
+function buildLinkedTicketsSection(tickets) {
+  const lines = tickets.map(ticket => `- [${ticket.id}](${ticket.url}) — ${ticket.name} — lié le ${ticket.linkedAt}`);
+  return `${LINKED_TICKETS_START}\n## Tickets liés\n\n${lines.join("\n")}\n${LINKED_TICKETS_END}`;
+}
+
+async function updatePullRequestLinkedTickets(targets) {
+  const ticketRows = [];
+
+  for (const pageId of targets.keys()) {
+    try {
+      const page = await notionFetch(`/pages/${pageId}`);
+      const id = readPageTicketId(page);
+      if (!id) {
+        console.warn(`⚠️  Page ${pageId}: ID ticket illisible, absente de la description PR`);
+        continue;
+      }
+      ticketRows.push({
+        id,
+        url: page.url || `https://www.notion.so/${pageId.replace(/-/g, "")}`,
+        name: readPageTitle(page) || "(sans titre)",
+      });
+    } catch (err) {
+      console.warn(`⚠️  Lecture ticket ${pageId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  ticketRows.sort((a, b) => a.id.localeCompare(b.id, "fr"));
+  if (!ticketRows.length) {
+    console.warn("⚠️  Aucun ticket lisible pour la description de la PR");
+    return;
+  }
+
+  // Body frais : un run en file ne doit pas écraser une description déjà sync / éditée.
+  let currentBody = PR_BODY;
+  try {
+    const pr = await githubFetch(`/pulls/${PR_NUMBER}`);
+    if (typeof pr?.body === "string") currentBody = pr.body;
+  } catch (err) {
+    console.warn(`⚠️  Lecture body PR #${PR_NUMBER}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const existingDates = parseExistingLinkDates(currentBody);
+  const linkedAtNow = formatFrDateTime(new Date().toISOString());
+  const tickets = ticketRows.map(row => ({
+    ...row,
+    linkedAt: existingDates.get(row.id) || linkedAtNow,
+  }));
+
+  const section = buildLinkedTicketsSection(tickets);
+  const nextBody = upsertLinkedTicketsSection(currentBody, section);
+  if (nextBody.trim() === String(currentBody || "").trim()) {
+    console.log(`📝 Description PR #${PR_NUMBER}: tickets liés inchangés — skip`);
+    return;
+  }
+
+  await githubFetch(`/pulls/${PR_NUMBER}`, { method: "PATCH", body: { body: nextBody } });
+  console.log(`📝 Description PR #${PR_NUMBER}: ${tickets.length} ticket(s) lié(s)`);
 }
 
 main().catch(err => {
